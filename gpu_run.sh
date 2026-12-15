@@ -1,20 +1,7 @@
-#!/bin/sh -l
-#SBATCH -A amannodi          # amannodi from amannodi-f
-#SBATCH --qos=normal         # normal/standby
-#SBATCH --partition=a100-40gb     # partition that matches your available GPUs
-#SBATCH --nodes=1
-#SBATCH --gpus-per-node=1
-#SBATCH --ntasks-per-node=1
-#SBATCH --mem=80G
-#SBATCH -t 4-00:00:00
-#SBATCH --job-name=MACE-Scratch
-#SBATCH --output=mace_training_%j.out
-#SBATCH --error=mace_training_%j.err
-
-# Load necessary modules (adjust for your system)
+# Load necessary modules 
 module load conda
 
-# Activate your conda environment (if using conda)
+# Activate your conda environment 
 conda activate mace-defect
 
 nvidia-smi
