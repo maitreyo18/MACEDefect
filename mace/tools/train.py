@@ -9,11 +9,12 @@ import logging
 import time
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 import torch.distributed
+from ase.data import chemical_symbols
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim import LBFGS
 from torch.optim.swa_utils import SWALR, AveragedModel
@@ -44,6 +45,54 @@ class SWAContainer:
     scheduler: SWALR
     start: int
     loss_fn: torch.nn.Module
+
+
+@dataclasses.dataclass
+class ChargeTraining:
+    """Per-atom charge training on a dataset separate from energy and forces."""
+
+    train_loader: DataLoader
+    valid_loader: Optional[DataLoader]
+    weight: float
+
+
+def charge_loss(model: torch.nn.Module, batch, training: bool) -> torch.Tensor:
+    """Squared error of every atom's QEq charge, shape [n_atoms]."""
+    output = model(batch.to_dict(), training=training, compute_force=False)
+    return torch.square(output["qeq_charges"] - batch.charges)
+
+
+def evaluate_charges(
+    model: torch.nn.Module, data_loader: DataLoader, device: torch.device
+) -> Tuple[float, Dict[int, float]]:
+    """Return the per-atom charge MSE and the charge RMSE of each element."""
+    errors, numbers = [], []
+    with preserve_grad_state(model):
+        for batch in data_loader:
+            batch = batch.to(device)
+            errors.append(charge_loss(model, batch, training=False).detach())
+            numbers.append(model.atomic_numbers[batch.node_attrs.argmax(dim=-1)])
+    err, z = torch.cat(errors), torch.cat(numbers)
+    rmse = {int(zi): err[z == zi].mean().sqrt().item() for zi in z.unique()}
+    return err.mean().item(), rmse
+
+
+def _validate_charges(model, charge_training, device, epoch, batch_size) -> float:
+    """Log charge errors and return the charge term of the validation loss."""
+    if charge_training is None or charge_training.valid_loader is None:
+        return 0.0
+    mse, rmse = evaluate_charges(model, charge_training.valid_loader, device)
+    phrase = "Initial" if epoch is None else f"Epoch {epoch}"
+    per_element = ", ".join(f"{chemical_symbols[z]}={v:.4f}" for z, v in rmse.items())
+    logging.info(f"{phrase}: charges: RMSE_q={mse**0.5:.4f} e ({per_element})")
+    # `evaluate` sums the batch-mean losses but divides by the number of graphs, so
+    # scale by 1/batch_size to keep the charge weight the same as in training.
+    return charge_training.weight * mse / batch_size
+
+
+def _cycle(data_loader):
+    while True:
+        yield from data_loader
 
 
 def valid_err_log(
@@ -173,6 +222,7 @@ def train(
     train_sampler: Optional[DistributedSampler] = None,
     rank: Optional[int] = 0,
     verbose: bool = False,
+    charge_training: Optional[ChargeTraining] = None,
 ):
     lowest_loss = np.inf
     valid_loss = np.inf
@@ -190,6 +240,9 @@ def train(
     logging.info("Started training, reporting errors on validation set")
     logging.info("Loss metrics on validation set")
     epoch = start_epoch
+    charge_batches = (
+        _cycle(charge_training.train_loader) if charge_training is not None else None
+    )
 
     # log validation loss before _any_ training
     for valid_loader_name, valid_loader in valid_loaders.items():
@@ -199,6 +252,9 @@ def train(
             data_loader=valid_loader,
             output_args=output_args,
             device=device,
+        )
+        valid_loss_head += _validate_charges(
+            model, charge_training, device, None, valid_loader.batch_size
         )
         valid_err_log(
             valid_loss_head, eval_metrics, logger, log_errors, None, valid_loader_name
@@ -245,6 +301,8 @@ def train(
             distributed_model=distributed_model,
             rank=rank,
             verbose=verbose,
+            charge_batches=charge_batches,
+            charges_weight=charge_training.weight if charge_training else 0.0,
         )
         if distributed:
             torch.distributed.barrier()
@@ -268,6 +326,9 @@ def train(
                         data_loader=valid_loader,
                         output_args=output_args,
                         device=device,
+                    )
+                    valid_loss_head += _validate_charges(
+                        model, charge_training, device, epoch, valid_loader.batch_size
                     )
                     if rank == 0:
                         valid_err_log(
@@ -364,6 +425,8 @@ def train_one_epoch(
     distributed_model: Optional[DistributedDataParallel] = None,
     rank: Optional[int] = 0,
     verbose: bool = False,
+    charge_batches: Optional[Iterator] = None,
+    charges_weight: float = 0.0,
 ) -> None:
     model_to_train = model if distributed_model is None else distributed_model
 
@@ -398,6 +461,8 @@ def train_one_epoch(
                 device=device,
                 verbose=verbose and batch_idx == 0,
                 epoch=epoch,
+                charge_batch=next(charge_batches) if charge_batches else None,
+                charges_weight=charges_weight,
             )
             if "qeq_energy_sum" in opt_metrics:
                 epoch_E_inter += opt_metrics["qeq_interaction_energy_sum"]
@@ -495,9 +560,13 @@ def take_step(
     device: torch.device,
     verbose: bool = False,
     epoch: int = 0,
+    charge_batch: Optional[torch_geometric.batch.Batch] = None,
+    charges_weight: float = 0.0,
 ) -> Tuple[float, Dict[str, Any]]:
     start_time = time.time()
     batch = batch.to(device)
+    if charge_batch is not None:
+        charge_batch = charge_batch.to(device)
     batch_dict = batch.to_dict()
     output_holder: Dict[str, Any] = {}
 
@@ -512,6 +581,15 @@ def take_step(
         )
         loss = loss_fn(pred=output, ref=batch)
         loss.backward()
+        if charge_batch is not None:
+            # Gradients add up, so this is one step on the energy + forces + charges
+            # loss; a separate backward just frees the first graph sooner.
+            loss_charges = (
+                charges_weight * charge_loss(model, charge_batch, training=True).mean()
+            )
+            loss_charges.backward()
+            output_holder["loss_charges"] = loss_charges.detach()
+            loss = loss.detach() + output_holder["loss_charges"]
         if max_grad_norm is not None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
         if output.get("qeq_energy") is not None:
@@ -531,6 +609,8 @@ def take_step(
         "loss": to_numpy(loss),
         "time": time.time() - start_time,
     }
+    if "loss_charges" in output_holder:
+        loss_dict["loss_charges"] = to_numpy(output_holder["loss_charges"])
     if "output" in output_holder:
         with torch.no_grad():
             out = output_holder["output"]

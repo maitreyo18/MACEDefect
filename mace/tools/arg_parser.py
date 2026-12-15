@@ -1014,6 +1014,39 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         "(MACEDefect models only; no effect on other model types).",
     )
     parser.add_argument(
+        "--use_qeq",
+        type=str2bool,
+        default=True,
+        help="Use charge equilibration (QEq) in MACEDefect. If False, train "
+        "without the QEq energy term (MACEDefect model only).",
+    )
+    parser.add_argument(
+        "--train_charge",
+        type=str2bool,
+        default=False,
+        help="Also train the QEq charges against per-atom DDEC6 charges from "
+        "--charges_file (MACEDefect with --use_qeq True only).",
+    )
+    parser.add_argument(
+        "--charges_file",
+        type=str,
+        default=None,
+        help="DDEC6 net atomic charges xyz from Chargemol (path or glob). "
+        "Used only for the charge loss.",
+    )
+    parser.add_argument(
+        "--charges_weight",
+        type=float,
+        default=1.0,
+        help="Weight of the per-atom charge loss when --train_charge is True.",
+    )
+    parser.add_argument(
+        "--charges_batch_size",
+        type=int,
+        default=2,
+        help="Structures from --charges_file used in each training step.",
+    )
+    parser.add_argument(
         "--density_smearing_width",
         type=float,
         default=1.2,

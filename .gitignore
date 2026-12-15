@@ -58,3 +58,7 @@ htmlcov/
 __pycache__/
 *.pyc
 *.pyo
+
+# SLURM logs
+mace_training_*.out
+mace_training_*.err

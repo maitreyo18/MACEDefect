@@ -13,6 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import List, Optional
 
+import numpy as np
 import torch.distributed
 from e3nn.util import jit
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -85,6 +86,55 @@ def main() -> None:
     run(args)
 
 
+def get_charge_training(args, heads, z_table, model) -> tools.ChargeTraining:
+    """Build the loaders for training QEq charges against args.charges_file."""
+    if len(heads) != 1:
+        raise ValueError("train_charge=True supports single-head training only")
+    configs = data.read_ddec6_charges(args.charges_file, head_name=heads[0])
+    unknown_z = {int(z) for c in configs for z in c.atomic_numbers} - set(z_table.zs)
+    if unknown_z:
+        raise ValueError(f"charges_file has elements not in train_file: {unknown_z}")
+    states = {int(c.properties["total_charge"]) for c in configs}
+    unknown_q = states - set(model.known_charges.tolist())
+    if unknown_q:
+        raise ValueError(
+            f"charges_file has charge states not in train_file: {sorted(unknown_q)}"
+        )
+
+    order = np.random.default_rng(args.seed).permutation(len(configs))
+    n_valid = 0
+    if len(configs) > 1 and args.valid_fraction > 0:
+        n_valid = max(1, int(args.valid_fraction * len(configs)))
+    dataset = [
+        data.AtomicData.from_config(
+            configs[i], z_table=z_table, cutoff=args.r_max, heads=heads
+        )
+        for i in order
+    ]
+    logging.info(
+        f"Charge training: {len(configs)} structures from {args.charges_file} "
+        f"(train={len(dataset) - n_valid}, valid={n_valid}), "
+        f"total charges {sorted(states)}, weight={args.charges_weight}, "
+        f"batch size={args.charges_batch_size}"
+    )
+    return tools.ChargeTraining(
+        train_loader=torch_geometric.dataloader.DataLoader(
+            dataset[n_valid:],
+            batch_size=args.charges_batch_size,
+            shuffle=True,
+            generator=torch.Generator().manual_seed(args.seed),
+        ),
+        valid_loader=(
+            torch_geometric.dataloader.DataLoader(
+                dataset[:n_valid], batch_size=args.valid_batch_size
+            )
+            if n_valid
+            else None
+        ),
+        weight=args.charges_weight,
+    )
+
+
 def run(args) -> None:
     """
     This script runs the training/fine tuning for mace
@@ -111,6 +161,14 @@ def run(args) -> None:
         for flag, (mace_default, macedefect_default) in _macedefect_defaults.items():
             if getattr(args, flag, mace_default) == mace_default:
                 setattr(args, flag, macedefect_default)
+
+    if args.train_charge:
+        if args.model != "MACEDefect" or not args.use_qeq:
+            raise ValueError("train_charge=True requires model=MACEDefect and use_qeq=True")
+        if args.charges_file is None:
+            raise ValueError("train_charge=True requires charges_file")
+        if args.distributed or args.lbfgs:
+            raise ValueError("train_charge=True does not support distributed or lbfgs")
 
     # default keyspec to update using heads dictionary
     args.key_specification = KeySpecification()
@@ -1031,6 +1089,10 @@ def run(args) -> None:
     else:
         plotter = None
 
+    charge_training = None
+    if args.train_charge:
+        charge_training = get_charge_training(args, heads, z_table, model)
+
     if args.dry_run:
         logging.info("DRY RUN mode enabled. Stopping now.")
         return
@@ -1071,6 +1133,7 @@ def run(args) -> None:
         train_sampler=train_sampler,
         rank=rank,
         verbose=args.verbose,
+        charge_training=charge_training,
     )
 
     logging.info("")

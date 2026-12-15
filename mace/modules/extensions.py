@@ -996,20 +996,28 @@ class MACEDefect(ScaleShiftMACE):
     """ScaleShiftMACE with total-charge conditioning and charge equilibration
     (QEq) for charged systems. Requires data["total_charge"] per graph.
     E_total = E0 + E_inter + E_QEq.
+    With use_qeq=False the QEq solve and its readouts are dropped
+    (E_total = E0 + E_inter); the total-charge conditioning is kept.
     """
+
+    # Class-level default so models saved before this flag existed still use QEq.
+    use_qeq: bool = True
 
     def __init__(
         self,
         known_charges: Optional[List[int]] = None,
         density_smearing_width: float = 1.2,
+        use_qeq: bool = True,
         **kwargs,
     ):
-        if not GRAPH_LONGRANGE_AVAILABLE:
+        if use_qeq and not GRAPH_LONGRANGE_AVAILABLE:
             raise ImportError(
-                "MACEDefect requires graph_longrange "
+                "MACEDefect with use_qeq=True requires graph_longrange "
                 "(pip install -r requirements/polar.txt)"
             )
         super().__init__(**kwargs)
+        self.use_qeq = use_qeq
+        self.density_smearing_width = density_smearing_width
 
         kc_sorted = (
             sorted(set(int(round(q)) for q in known_charges))
@@ -1040,6 +1048,9 @@ class MACEDefect(ScaleShiftMACE):
 
         self.chi_readouts = torch.nn.ModuleList()
         self.eta_readouts = torch.nn.ModuleList()
+        if not use_qeq:
+            return
+
         if num_interactions == 1:
             for readouts in (self.chi_readouts, self.eta_readouts):
                 readouts.append(
@@ -1093,7 +1104,6 @@ class MACEDefect(ScaleShiftMACE):
                             )
                         )
 
-        self.density_smearing_width = density_smearing_width
         kspace_cutoff = gto_basis_kspace_cutoff(
             sigmas=[density_smearing_width], max_l=0
         )
@@ -1260,35 +1270,41 @@ class MACEDefect(ScaleShiftMACE):
                 ]
             )
 
-        chi_per_atom = torch.zeros_like(node_e0)
-        eta_per_atom = torch.zeros_like(node_e0)
-        for i, (chi_readout, eta_readout) in enumerate(
-            zip(self.chi_readouts, self.eta_readouts)
-        ):
-            feat_idx = -1 if len(self.chi_readouts) == 1 else i
-            h = node_feats_list[feat_idx]
-            chi_per_atom = chi_per_atom + chi_readout(h, node_heads)[
-                num_atoms_arange, node_heads
-            ]
-            eta_per_atom = eta_per_atom + eta_readout(h, node_heads)[
-                num_atoms_arange, node_heads
-            ]
-        eta_per_atom = torch.nn.functional.softplus(eta_per_atom)
-
         node_feats_out = torch.cat(node_feats_list, dim=-1)
         node_inter_es = torch.sum(torch.stack(node_es_list, dim=0), dim=0)
         node_inter_es = self.scale_shift(node_inter_es, node_heads)
         inter_e = scatter_sum(node_inter_es, data["batch"], dim=-1, dim_size=num_graphs)
 
-        qeq_charges, e_qeq = self._solve_qeq_and_energy(
-            chi=chi_per_atom,
-            eta=eta_per_atom,
-            positions=positions,
-            batch=data["batch"],
-            cell=cell.view(num_graphs, 3, 3),
-            Q_tot=Q,
-            num_graphs=num_graphs,
-        )
+        qeq_charges: Optional[torch.Tensor] = None
+        chi_out: Optional[torch.Tensor] = None
+        eta_out: Optional[torch.Tensor] = None
+        e_qeq = torch.zeros_like(inter_e)
+        if self.use_qeq:
+            chi_per_atom = torch.zeros_like(node_e0)
+            eta_per_atom = torch.zeros_like(node_e0)
+            for i, (chi_readout, eta_readout) in enumerate(
+                zip(self.chi_readouts, self.eta_readouts)
+            ):
+                feat_idx = -1 if len(self.chi_readouts) == 1 else i
+                h = node_feats_list[feat_idx]
+                chi_per_atom = chi_per_atom + chi_readout(h, node_heads)[
+                    num_atoms_arange, node_heads
+                ]
+                eta_per_atom = eta_per_atom + eta_readout(h, node_heads)[
+                    num_atoms_arange, node_heads
+                ]
+            eta_per_atom = torch.nn.functional.softplus(eta_per_atom)
+
+            qeq_charges, e_qeq = self._solve_qeq_and_energy(
+                chi=chi_per_atom,
+                eta=eta_per_atom,
+                positions=positions,
+                batch=data["batch"],
+                cell=cell.view(num_graphs, 3, 3),
+                Q_tot=Q,
+                num_graphs=num_graphs,
+            )
+            chi_out, eta_out = chi_per_atom, eta_per_atom
 
         total_energy = e0 + inter_e + e_qeq
         node_energy = node_e0.clone().double() + node_inter_es.clone().double()
@@ -1326,8 +1342,8 @@ class MACEDefect(ScaleShiftMACE):
             "interaction_energy": inter_e,
             "qeq_energy": e_qeq,
             "qeq_charges": qeq_charges,
-            "chi": chi_per_atom,
-            "eta": eta_per_atom,
+            "chi": chi_out,
+            "eta": eta_out,
             "forces": forces,
             "edge_forces": edge_forces,
             "virials": virials,

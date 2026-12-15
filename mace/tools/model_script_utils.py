@@ -311,6 +311,7 @@ def _build_model(
                 "(key: 'total_charge'). Check your XYZ file has this info key."
             )
         logging.info(f"Charge states identified in training data: {known_charges}")
+        logging.info(f"MACEDefect charge equilibration (use_qeq): {args.use_qeq}")
         return modules.MACEDefect(
             **model_config,
             pair_repulsion=args.pair_repulsion,
@@ -326,6 +327,7 @@ def _build_model(
             heads=heads,
             known_charges=known_charges,
             density_smearing_width=args.density_smearing_width,
+            use_qeq=args.use_qeq,
         )
     if args.model == "PolarMACE" and model_config_foundation is not None:
         return modules.PolarMACE(**model_config_foundation)

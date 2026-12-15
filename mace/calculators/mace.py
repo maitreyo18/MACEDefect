@@ -16,7 +16,11 @@ os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
 
 import numpy as np
 import torch
-from ase.calculators.calculator import Calculator, all_changes
+from ase.calculators.calculator import (
+    Calculator,
+    PropertyNotImplementedError,
+    all_changes,
+)
 from ase.stress import full_3x3_to_voigt_6_stress
 from e3nn import o3
 
@@ -68,6 +72,18 @@ _EDGE_PAD_HEADROOM = 1.25
 
 def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
+
+
+class _DefectResults(dict):
+    """Results dict that explains why a model trained without QEq has no charges."""
+
+    def __missing__(self, key):
+        if key == "qeq_charges":
+            raise PropertyNotImplementedError(
+                "qeq_charges is not available: the model (or a committee member) "
+                "was trained with use_qeq=False. Train with use_qeq=True to get charges."
+            )
+        raise KeyError(key)
 
 
 def get_model_dtype(model: torch.nn.Module) -> torch.dtype:
@@ -263,6 +279,9 @@ class MACECalculator(Calculator):
 
         for model in self.models:
             model.to(device)
+
+        # MACE-Defect models may be trained without QEq (use_qeq=False)
+        self.has_qeq = all(getattr(model, "use_qeq", True) for model in self.models)
 
         if has_ipex and device == "xpu":
             for model in self.models:
@@ -547,6 +566,15 @@ class MACECalculator(Calculator):
             real_num_edges,
         )
 
+    def get_property(self, name, atoms=None, allow_calculation=True):
+        if (
+            name == "qeq_charges"
+            and self.model_type == "MACE-Defect"
+            and not self.has_qeq
+        ):
+            return _DefectResults()[name]  # raises the explanatory error
+        return super().get_property(name, atoms, allow_calculation)
+
     def _atoms_to_batch(self, atoms):
         self.arrays_keys.update({self.charges_key: "charges"})
         keyspec = mace_data.KeySpecification(
@@ -667,6 +695,9 @@ class MACECalculator(Calculator):
                 "compute_atomic_stresses": self.compute_atomic_stresses,
             }
             out = model(batch_dict, **model_kwargs)
+            if self.model_type == "MACE-Defect" and not self.has_qeq:
+                # Never average charges with committee members that have none
+                out["qeq_charges"] = None
             if is_padded:
                 out = self._slice_real_outputs(out, num_real_atoms)
             if i == 0:
@@ -678,7 +709,7 @@ class MACECalculator(Calculator):
                     val[i] = out[key].detach()
 
         # covert from ret_tensors to calculator results dict
-        self.results = {}
+        self.results = _DefectResults() if self.model_type == "MACE-Defect" else {}
         scalar_tensors = set(["energy"])
         results_store_ensemble = set(["energy", "forces", "stress", "dipole"])
         results_map = [

@@ -1,4 +1,5 @@
 from .atomic_data import AtomicData
+from .ddec6 import read_ddec6_charges
 from .hdf5_dataset import HDF5Dataset, dataset_from_sharded_hdf5
 from .lmdb_dataset import LMDBDataset
 from .neighborhood import get_neighborhood
@@ -40,5 +41,6 @@ __all__ = [
     "KeySpecification",
     "update_keyspec_from_kwargs",
     "LMDBDataset",
+    "read_ddec6_charges",
     "build_fake_padding_graph",
 ]

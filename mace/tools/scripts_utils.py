@@ -379,6 +379,7 @@ def extract_config_mace_model(model: torch.nn.Module) -> Dict[str, Any]:
     if model.__class__.__name__ == "MACEDefect":
         config["known_charges"] = model.known_charges.tolist()
         config["density_smearing_width"] = model.density_smearing_width
+        config["use_qeq"] = model.use_qeq
     return config
 
 

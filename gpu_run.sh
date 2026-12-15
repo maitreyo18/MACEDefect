@@ -6,7 +6,7 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --mem=80G
-#SBATCH -t 5-00:00:00
+#SBATCH -t 4-00:00:00
 #SBATCH --job-name=MACE-Scratch
 #SBATCH --output=mace_training_%j.out
 #SBATCH --error=mace_training_%j.err

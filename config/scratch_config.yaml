@@ -43,7 +43,15 @@ scaling: "rms_forces_scaling"
 E0s: "average"
 
 # MACEDefect-specific
+use_qeq: True                # False: train without charge equilibration (QEq)
 density_smearing_width: 1.2
+
+# Charge training against DDEC6 charges (needs use_qeq: True).
+# Off for now; uncomment these lines to turn it on.
+# train_charge: True
+# charges_file: "ddec6_charges.xyz"   # DDEC6 xyz (path or glob), used only for charges
+# charges_weight: 1.0
+# charges_batch_size: 2      # structures from charges_file per training step
 
 # -----------------------------------------------------------------------
 # Training
