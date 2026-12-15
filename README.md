@@ -4,8 +4,6 @@ Charge-aware MACE with charge equilibration (QEq) for charged point defects in p
 
 `E_total = E0 + E_inter + E_QEq` — the total charge `Q` conditions a learned embedding added to every atom's species embedding before message passing, and QEq charges/energy are solved analytically each forward pass.
 
-Everything else (training CLI, `MACECalculator`, cuEquivariance acceleration, checkpoints) works exactly the same way as any other mace model — see the main [README.md](README.md) for those.
-
 ## Installation
 
 Use a conda environment with Python 3.11 (tested with 3.11.16):
