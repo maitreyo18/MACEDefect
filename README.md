@@ -11,7 +11,6 @@ Everything else (training CLI, `MACECalculator`, cuEquivariance acceleration, ch
 Use a conda environment with Python 3.11 (tested with 3.11.16):
 
 ```bash
-module load conda  # on HPC clusters, if conda is not already available
 conda create -n mace-defect python=3.11.16
 conda activate mace-defect
 ```
